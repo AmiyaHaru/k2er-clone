@@ -10,6 +10,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -17,14 +18,15 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import com.k2erclone.app.model.Anchor
 import com.k2erclone.app.model.BindingType
 import com.k2erclone.app.model.KeyBinding
 import com.k2erclone.app.model.ProfileStore
 import com.k2erclone.app.shizuku.ShizukuTouchManager
 
 /**
- * Floating overlay service that renders virtual mapped buttons.
- * Users can drag buttons to match game controls; positions are saved automatically.
+ * Floating overlay service using GameScrcpy v3 normalized `anchor` + `offset` coordinates.
+ * Supports custom key creation, per-app profiles, and distinct visuals per control type.
  */
 class OverlayService : Service() {
 
@@ -33,6 +35,13 @@ class OverlayService : Service() {
     private var bindings = mutableListOf<KeyBinding>()
     private var editMode = true
     private var activePackage: String = ""
+
+    private fun screenSize(): Pair<Float, Float> {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        return dm.widthPixels.toFloat().coerceAtLeast(1f) to dm.heightPixels.toFloat().coerceAtLeast(1f)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -50,24 +59,29 @@ class OverlayService : Service() {
             }
             ACTION_ADD_BUTTON -> {
                 val nextId = bindings.size
+                val customLabel = intent.getStringExtra(EXTRA_KEY_LABEL)?.takeIf { it.isNotBlank() } ?: "K$nextId"
+                val customInput = intent.getStringExtra(EXTRA_KEY_INPUT)?.takeIf { it.isNotBlank() } ?: "Key$customLabel"
+                val customType = BindingType.fromWire(intent.getStringExtra(EXTRA_KEY_TYPE))
                 bindings.add(
                     KeyBinding(
-                        id = "btn_$nextId",
-                        label = "K$nextId",
-                        type = BindingType.TAP,
-                        keyCode = 0,
-                        x = 500f,
-                        y = 500f,
+                        id = "custom_${customType.wireName}_$nextId",
+                        label = customLabel,
+                        type = customType,
+                        inputs = mutableMapOf("press" to customInput),
+                        anchor = Anchor.CENTER,
+                        offsetX = 0f,
+                        offsetY = 0f,
                         pointerId = nextId % 10
                     )
                 )
-                ProfileStore.save(this, bindings)
+                saveCurrentBindings()
                 renderButtons()
             }
             ACTION_LOAD_FPS -> {
                 val fps = ProfileStore.presetFps()
+                activePackage = ""
                 ProfileStore.setActiveProfileName(this, fps.name)
-                bindings = fps.bindings
+                bindings = fps.controls
                 ProfileStore.save(this, bindings)
                 renderButtons()
             }
@@ -75,7 +89,7 @@ class OverlayService : Service() {
                 val moba = ProfileStore.presetMoba()
                 activePackage = ""
                 ProfileStore.setActiveProfileName(this, moba.name)
-                bindings = moba.bindings
+                bindings = moba.controls
                 ProfileStore.save(this, bindings)
                 renderButtons()
             }
@@ -94,14 +108,17 @@ class OverlayService : Service() {
 
     private fun renderButtons() {
         clearViews()
+        val (sw, sh) = screenSize()
         for (binding in bindings) {
             val view = createButtonView(binding)
             val size = when (binding.type) {
-                BindingType.JOYSTICK -> (binding.radius * 1.4f).toInt().coerceAtLeast(180)
+                BindingType.JOYSTICK -> (binding.radius * sh * 1.15f).toInt().coerceIn(150, 280)
                 BindingType.AIM_LOCK -> 160
                 BindingType.MOBA_SKILL -> 130
-                else -> 120
+                else -> 116
             }
+            val px = binding.screenX(sw) - size / 2f
+            val py = binding.screenY(sh) - size / 2f
             val lp = WindowManager.LayoutParams(
                 size,
                 size,
@@ -113,12 +130,12 @@ class OverlayService : Service() {
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = binding.x.toInt()
-                y = binding.y.toInt()
+                x = px.toInt()
+                y = py.toInt()
             }
 
             if (editMode) {
-                attachDragListener(view, lp, binding)
+                attachDragListener(view, lp, binding, size)
             } else {
                 attachInjectTouchListener(view, binding)
             }
@@ -130,10 +147,13 @@ class OverlayService : Service() {
 
     private fun createButtonView(binding: KeyBinding): View {
         val fillColor = when {
-            !editMode -> Color.argb(70, 255, 255, 255)
+            !editMode -> Color.argb(65, 255, 255, 255)
             binding.type == BindingType.JOYSTICK -> Color.argb(120, 16, 185, 129)
             binding.type == BindingType.AIM_LOCK -> Color.argb(120, 245, 158, 11)
             binding.type == BindingType.MOBA_SKILL -> Color.argb(160, 168, 85, 247)
+            binding.type == BindingType.HOLD -> Color.argb(160, 239, 68, 68)
+            binding.type == BindingType.BURST -> Color.argb(160, 236, 72, 153)
+            binding.type == BindingType.DOUBLE_TAP -> Color.argb(160, 14, 165, 233)
             else -> Color.argb(180, 33, 150, 243)
         }
         val bg = GradientDrawable().apply {
@@ -147,7 +167,7 @@ class OverlayService : Service() {
                 TextView(this@OverlayService).apply {
                     text = binding.label
                     setTextColor(Color.WHITE)
-                    textSize = 18f
+                    textSize = 15f
                     gravity = Gravity.CENTER
                 },
                 FrameLayout.LayoutParams(
@@ -158,7 +178,7 @@ class OverlayService : Service() {
         }
     }
 
-    private fun attachDragListener(view: View, lp: WindowManager.LayoutParams, binding: KeyBinding) {
+    private fun attachDragListener(view: View, lp: WindowManager.LayoutParams, binding: KeyBinding, size: Int) {
         var initX = 0
         var initY = 0
         var touchX = 0f
@@ -179,8 +199,8 @@ class OverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    binding.x = lp.x.toFloat()
-                    binding.y = lp.y.toFloat()
+                    val (sw, sh) = screenSize()
+                    binding.setFromScreen(lp.x + size / 2f, lp.y + size / 2f, sw, sh)
                     saveCurrentBindings()
                     true
                 }
@@ -192,11 +212,22 @@ class OverlayService : Service() {
     private fun attachInjectTouchListener(view: View, binding: KeyBinding) {
         view.setOnTouchListener { _, event ->
             val svc = ShizukuTouchManager.touchService ?: return@setOnTouchListener false
+            val (sw, sh) = screenSize()
+            val x = binding.screenX(sw)
+            val y = binding.screenY(sh)
             when (event.action) {
-                MotionEvent.ACTION_DOWN -> svc.injectTouchDown(binding.pointerId, binding.x, binding.y)
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> svc.injectTouchUp(binding.pointerId, binding.x, binding.y)
+                MotionEvent.ACTION_DOWN -> svc.injectTouchDown(binding.pointerId, x, y)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> svc.injectTouchUp(binding.pointerId, x, y)
                 else -> false
             }
+        }
+    }
+
+    private fun saveCurrentBindings() {
+        if (activePackage.isNotBlank()) {
+            ProfileStore.saveForPackage(this, activePackage, bindings)
+        } else {
+            ProfileStore.save(this, bindings)
         }
     }
 
@@ -218,7 +249,7 @@ class OverlayService : Service() {
         }
         return NotificationCompat.Builder(this, channelId)
             .setContentTitle("K2er Clone đang chạy")
-            .setContentText(if (editMode) "Chế độ chỉnh vị trí nút" else "Đang ánh xạ phím qua Shizuku")
+            .setContentText(if (editMode) "Chế độ chỉnh vị trí nút (anchor+offset)" else "Đang ánh xạ phím qua Shizuku")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
     }
@@ -230,14 +261,6 @@ class OverlayService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun saveCurrentBindings() {
-        if (activePackage.isNotBlank()) {
-            ProfileStore.saveForPackage(this, activePackage, bindings)
-        } else {
-            ProfileStore.save(this, bindings)
-        }
-    }
-
     companion object {
         const val ACTION_TOGGLE_EDIT = "com.k2erclone.app.TOGGLE_EDIT"
         const val ACTION_ADD_BUTTON = "com.k2erclone.app.ADD_BUTTON"
@@ -245,6 +268,9 @@ class OverlayService : Service() {
         const val ACTION_LOAD_MOBA = "com.k2erclone.app.LOAD_MOBA"
         const val ACTION_LOAD_PACKAGE = "com.k2erclone.app.LOAD_PACKAGE"
         const val EXTRA_PACKAGE_NAME = "package_name"
+        const val EXTRA_KEY_LABEL = "key_label"
+        const val EXTRA_KEY_INPUT = "key_input"
+        const val EXTRA_KEY_TYPE = "key_type"
         const val ACTION_STOP = "com.k2erclone.app.STOP_OVERLAY"
     }
 }
