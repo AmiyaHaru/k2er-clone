@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="K2er Clone (Shizuku)"
+        android:textSize="24sp"
+        android:textStyle="bold"
+        android:layout_marginBottom="12dp" />
+
+    <TextView
+        android:id="@+id/tvStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#1E293B"
+        android:textColor="#E2E8F0"
+        android:padding="14dp"
+        android:textSize="14sp"
+        android:layout_marginBottom="16dp" />
+
+    <Button
+        android:id="@+id/btnRequestShizuku"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="1. Cấp quyền / Kết nối Shizuku"
+        android:layout_marginBottom="8dp" />
+
+    <Button
+        android:id="@+id/btnOverlayPerm"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="2. Cấp quyền Overlay (vẽ lên game)"
+        android:layout_marginBottom="8dp" />
+
+    <Button
+        android:id="@+id/btnStartOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="3. Bật Overlay ánh xạ phím"
+        android:layout_marginBottom="8dp" />
+
+    <Button
+        android:id="@+id/btnToggleEdit"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Chuyển chế độ: Kéo thả / Chơi"
+        android:layout_marginBottom="8dp" />
+
+    <Button
+        android:id="@+id/btnAddKey"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="+ Thêm nút ảo"
+        android:layout_marginBottom="8dp" />
+
+    <Button
+        android:id="@+id/btnStopOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Tắt Overlay" />
+
+</LinearLayout>
