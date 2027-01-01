@@ -1,36 +1,38 @@
 package com.k2erclone.app.input
 
-import android.view.InputDevice
+import android.os.Handler
+import android.os.Looper
 import android.view.KeyEvent
-import android.view.MotionEvent
 import com.k2erclone.app.model.BindingType
 import com.k2erclone.app.model.KeyBinding
 import com.k2erclone.app.shizuku.ShizukuTouchManager
 import kotlin.math.hypot
 
 /**
- * Translates physical keyboard, mouse, and gamepad events into multi-touch
- * coordinates injected via Shizuku's ITouchService.
- *
- * Supports:
- * - TAP: instant press/release
- * - JOYSTICK: WASD or left analog stick -> virtual thumbstick
- * - AIM_LOCK: FPS camera pan with auto-recenter when reaching zone boundary
- * - MOBA_SKILL: hold skill button, aim with direction vector, release to cast
- * - SWIPE: quick down -> move -> up
+ * Multi-touch input engine modeled after GameScrcpy v3:
+ * - Normalized `anchor` + `offset` converted to actual screen pixels on the fly
+ * - Supports `tap`, `hold`, `wasd` (with `sprint` + `sprintScale`),
+ *   `camera` (with `lockKey` toggle), `moba_skill`, `burst`, and `double_tap`.
  */
-class InputEngine(private var bindings: List<KeyBinding>) {
-
-    private val pressedWasd = mutableSetOf<Int>()
+class InputEngine(
+    private var bindings: List<KeyBinding>,
+    private var screenW: Float = 2400f,
+    private var screenH: Float = 1080f
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pressedInputs = mutableSetOf<String>()
     private var joystickDown = false
-
-    // FPS camera state
+    private var cameraLocked = true
     private var aimDown = false
     private var aimX = 0f
     private var aimY = 0f
-
-    // MOBA active skill state (pointerId -> current aim vector)
     private val activeSkills = mutableMapOf<Int, KeyBinding>()
+    private val burstRunnables = mutableMapOf<String, Runnable>()
+
+    fun updateScreenSize(w: Float, h: Float) {
+        screenW = w.coerceAtLeast(1f)
+        screenH = h.coerceAtLeast(1f)
+    }
 
     fun updateBindings(newBindings: List<KeyBinding>) {
         releaseAll()
@@ -38,178 +40,233 @@ class InputEngine(private var bindings: List<KeyBinding>) {
     }
 
     fun releaseAll() {
-        pressedWasd.clear()
+        pressedInputs.clear()
         joystickDown = false
         aimDown = false
         activeSkills.clear()
+        burstRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        burstRunnables.clear()
         ShizukuTouchManager.touchService?.releaseAll()
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {
-        val svc = ShizukuTouchManager.touchService ?: return false
-        val code = event.keyCode
-        val isDown = event.action == KeyEvent.ACTION_DOWN
-        val isUp = event.action == KeyEvent.ACTION_UP
+        val inputName = keyCodeToWireName(event.keyCode) ?: return false
+        return if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            onInputDown(inputName)
+        } else if (event.action == KeyEvent.ACTION_UP) {
+            onInputUp(inputName)
+        } else {
+            false
+        }
+    }
 
-        // 1. Check WASD -> JOYSTICK
-        if (code == KeyEvent.KEYCODE_W || code == KeyEvent.KEYCODE_A ||
-            code == KeyEvent.KEYCODE_S || code == KeyEvent.KEYCODE_D
-        ) {
-            val joy = bindings.firstOrNull { it.type == BindingType.JOYSTICK } ?: return false
-            if (isDown) pressedWasd.add(code)
-            if (isUp) pressedWasd.remove(code)
+    fun onInputDown(inputName: String): Boolean {
+        val svc = ShizukuTouchManager.touchService ?: return false
+        pressedInputs.add(inputName)
+
+        // Toggle FPS camera lock key (e.g. KeyE)
+        val cam = bindings.firstOrNull { it.type == BindingType.AIM_LOCK }
+        if (cam != null && cam.lockKey == inputName) {
+            cameraLocked = !cameraLocked
+            if (!cameraLocked && aimDown) {
+                svc.injectTouchUp(cam.pointerId, aimX, aimY)
+                aimDown = false
+            }
+            return true
+        }
+
+        // Check WASD / sprint joystick
+        val joy = bindings.firstOrNull { it.type == BindingType.JOYSTICK }
+        if (joy != null && joy.inputs.values.contains(inputName)) {
             updateWasdJoystick(joy)
             return true
         }
 
-        // 2. Match mapped buttons (TAP, MOBA_SKILL, SWIPE)
-        val binding = bindings.firstOrNull { it.keyCode == code } ?: return false
-        return when (binding.type) {
-            BindingType.TAP -> {
-                if (isDown && event.repeatCount == 0) {
-                    svc.injectTouchDown(binding.pointerId, binding.x, binding.y)
-                } else if (isUp) {
-                    svc.injectTouchUp(binding.pointerId, binding.x, binding.y)
-                }
+        // Match press binding
+        val b = bindings.firstOrNull { it.inputs["press"] == inputName } ?: return false
+        val x = b.screenX(screenW)
+        val y = b.screenY(screenH)
+
+        return when (b.type) {
+            BindingType.TAP, BindingType.HOLD -> {
+                svc.injectTouchDown(b.pointerId, x, y)
                 true
             }
             BindingType.MOBA_SKILL -> {
-                if (isDown && event.repeatCount == 0) {
-                    activeSkills[binding.pointerId] = binding
-                    svc.injectTouchDown(binding.pointerId, binding.x, binding.y)
-                } else if (isUp) {
-                    activeSkills.remove(binding.pointerId)
-                    svc.injectTouchUp(binding.pointerId, binding.x, binding.y)
-                }
+                activeSkills[b.pointerId] = b
+                svc.injectTouchDown(b.pointerId, x, y)
+                true
+            }
+            BindingType.DOUBLE_TAP -> {
+                svc.injectTouchDown(b.pointerId, x, y)
+                svc.injectTouchUp(b.pointerId, x, y)
+                mainHandler.postDelayed({
+                    svc.injectTouchDown(b.pointerId, x, y)
+                    svc.injectTouchUp(b.pointerId, x, y)
+                }, 60L)
+                true
+            }
+            BindingType.BURST -> {
+                startBurst(b, x, y)
                 true
             }
             BindingType.SWIPE -> {
-                if (isDown && event.repeatCount == 0) {
-                    svc.injectTouchDown(binding.pointerId, binding.x, binding.y)
-                    svc.injectTouchMove(binding.pointerId, binding.endX, binding.endY)
-                    svc.injectTouchUp(binding.pointerId, binding.endX, binding.endY)
-                }
+                val ex = b.anchor.basePoint(screenW, screenH).first + b.endOffsetX * screenW
+                val ey = b.anchor.basePoint(screenW, screenH).second + b.endOffsetY * screenH
+                svc.injectTouchDown(b.pointerId, x, y)
+                svc.injectTouchMove(b.pointerId, ex, ey)
+                svc.injectTouchUp(b.pointerId, ex, ey)
                 true
             }
             else -> false
         }
     }
 
-    fun handleMotionEvent(event: MotionEvent): Boolean {
+    fun onInputUp(inputName: String): Boolean {
         val svc = ShizukuTouchManager.touchService ?: return false
-        val src = event.source
+        pressedInputs.remove(inputName)
 
-        // Gamepad analog sticks
-        if (src and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK) {
-            val joy = bindings.firstOrNull { it.type == BindingType.JOYSTICK }
-            if (joy != null) {
-                val lx = deadzone(event.getAxisValue(MotionEvent.AXIS_X))
-                val ly = deadzone(event.getAxisValue(MotionEvent.AXIS_Y))
-                if (lx == 0f && ly == 0f) {
-                    if (joystickDown) {
-                        svc.injectTouchUp(joy.pointerId, joy.x, joy.y)
-                        joystickDown = false
-                    }
-                } else {
-                    val tx = joy.x + lx * joy.radius
-                    val ty = joy.y + ly * joy.radius
-                    if (!joystickDown) {
-                        svc.injectTouchDown(joy.pointerId, joy.x, joy.y)
-                        joystickDown = true
-                    }
-                    svc.injectTouchMove(joy.pointerId, tx, ty)
-                }
-            }
-
-            // Right stick -> AIM_LOCK (FPS camera) or active MOBA skill aim
-            val rx = deadzone(event.getAxisValue(MotionEvent.AXIS_Z))
-            val ry = deadzone(event.getAxisValue(MotionEvent.AXIS_RZ))
-            if (activeSkills.isNotEmpty()) {
-                activeSkills.values.forEach { skill ->
-                    svc.injectTouchMove(
-                        skill.pointerId,
-                        skill.x + rx * skill.radius,
-                        skill.y + ry * skill.radius
-                    )
-                }
-            } else {
-                val aim = bindings.firstOrNull { it.type == BindingType.AIM_LOCK }
-                if (aim != null && (rx != 0f || ry != 0f)) {
-                    applyAimDelta(aim, rx * aim.sensitivity * 14f, ry * aim.sensitivity * 14f)
-                }
-            }
+        val joy = bindings.firstOrNull { it.type == BindingType.JOYSTICK }
+        if (joy != null && joy.inputs.values.contains(inputName)) {
+            updateWasdJoystick(joy)
             return true
         }
 
-        return false
+        val b = bindings.firstOrNull { it.inputs["press"] == inputName } ?: return false
+        val x = b.screenX(screenW)
+        val y = b.screenY(screenH)
+
+        return when (b.type) {
+            BindingType.TAP, BindingType.HOLD -> {
+                svc.injectTouchUp(b.pointerId, x, y)
+                true
+            }
+            BindingType.MOBA_SKILL -> {
+                activeSkills.remove(b.pointerId)
+                svc.injectTouchUp(b.pointerId, x, y)
+                true
+            }
+            BindingType.BURST -> {
+                stopBurst(b.id)
+                true
+            }
+            else -> false
+        }
     }
 
     fun handleMouseDelta(dx: Float, dy: Float): Boolean {
+        val svc = ShizukuTouchManager.touchService ?: return false
         if (activeSkills.isNotEmpty()) {
-            val svc = ShizukuTouchManager.touchService ?: return false
             activeSkills.values.forEach { skill ->
+                val sx = skill.screenX(screenW)
+                val sy = skill.screenY(screenH)
+                val r = skill.radius * screenH
                 val len = hypot(dx, dy).coerceAtLeast(1f)
-                val sx = (dx / len) * skill.radius
-                val sy = (dy / len) * skill.radius
-                svc.injectTouchMove(skill.pointerId, skill.x + sx, skill.y + sy)
+                svc.injectTouchMove(skill.pointerId, sx + (dx / len) * r, sy + (dy / len) * r)
             }
             return true
         }
-        val aim = bindings.firstOrNull { it.type == BindingType.AIM_LOCK } ?: return false
-        applyAimDelta(aim, dx * aim.sensitivity, dy * aim.sensitivity)
-        return true
-    }
 
-    private fun applyAimDelta(aim: KeyBinding, dx: Float, dy: Float) {
-        val svc = ShizukuTouchManager.touchService ?: return
+        if (!cameraLocked) return false
+        val cam = bindings.firstOrNull { it.type == BindingType.AIM_LOCK } ?: return false
+        val cx = cam.screenX(screenW)
+        val cy = cam.screenY(screenH)
+        val zoneRadius = cam.radius * screenH
+
         if (!aimDown) {
-            aimX = aim.x
-            aimY = aim.y
-            svc.injectTouchDown(aim.pointerId, aimX, aimY)
+            aimX = cx
+            aimY = cy
+            svc.injectTouchDown(cam.pointerId, aimX, aimY)
             aimDown = true
         }
-        aimX += dx
-        aimY += dy
+        aimX += dx * cam.sensitivity
+        aimY += dy * cam.sensitivity
 
-        // Auto-recenter when dragging past camera zone radius (just like K2er FPS mode)
-        if (hypot(aimX - aim.x, aimY - aim.y) > aim.radius) {
-            svc.injectTouchUp(aim.pointerId, aimX, aimY)
-            aimX = aim.x
-            aimY = aim.y
-            svc.injectTouchDown(aim.pointerId, aimX, aimY)
+        if (hypot(aimX - cx, aimY - cy) > zoneRadius) {
+            svc.injectTouchUp(cam.pointerId, aimX, aimY)
+            aimX = cx
+            aimY = cy
+            svc.injectTouchDown(cam.pointerId, aimX, aimY)
         } else {
-            svc.injectTouchMove(aim.pointerId, aimX, aimY)
+            svc.injectTouchMove(cam.pointerId, aimX, aimY)
         }
+        return true
     }
 
     private fun updateWasdJoystick(joy: KeyBinding) {
         val svc = ShizukuTouchManager.touchService ?: return
         var dx = 0f
         var dy = 0f
-        if (KeyEvent.KEYCODE_W in pressedWasd) dy -= 1f
-        if (KeyEvent.KEYCODE_S in pressedWasd) dy += 1f
-        if (KeyEvent.KEYCODE_A in pressedWasd) dx -= 1f
-        if (KeyEvent.KEYCODE_D in pressedWasd) dx += 1f
+        if (joy.inputs["up"] in pressedInputs) dy -= 1f
+        if (joy.inputs["down"] in pressedInputs) dy += 1f
+        if (joy.inputs["left"] in pressedInputs) dx -= 1f
+        if (joy.inputs["right"] in pressedInputs) dx += 1f
+
+        val cx = joy.screenX(screenW)
+        val cy = joy.screenY(screenH)
 
         if (dx == 0f && dy == 0f) {
             if (joystickDown) {
-                svc.injectTouchUp(joy.pointerId, joy.x, joy.y)
+                svc.injectTouchUp(joy.pointerId, cx, cy)
                 joystickDown = false
             }
             return
         }
 
+        val sprintKey = joy.inputs["sprint"]
+        val isSprinting = sprintKey != null && sprintKey in pressedInputs
+        val r = joy.radius * screenH * (if (isSprinting) joy.sprintScale else 1.0f)
+
         val len = hypot(dx, dy)
-        val tx = joy.x + (dx / len) * joy.radius
-        val ty = joy.y + (dy / len) * joy.radius
+        val tx = cx + (dx / len) * r
+        val ty = cy + (dy / len) * r
         if (!joystickDown) {
-            svc.injectTouchDown(joy.pointerId, joy.x, joy.y)
+            svc.injectTouchDown(joy.pointerId, cx, cy)
             joystickDown = true
         }
         svc.injectTouchMove(joy.pointerId, tx, ty)
     }
 
-    private fun deadzone(v: Float, threshold: Float = 0.12f): Float {
-        return if (kotlin.math.abs(v) < threshold) 0f else v
+    private fun startBurst(b: KeyBinding, x: Float, y: Float) {
+        stopBurst(b.id)
+        val runnable = object : Runnable {
+            override fun run() {
+                val svc = ShizukuTouchManager.touchService ?: return
+                svc.injectTouchDown(b.pointerId, x, y)
+                svc.injectTouchUp(b.pointerId, x, y)
+                mainHandler.postDelayed(this, b.burstIntervalMs.coerceAtLeast(20L))
+            }
+        }
+        burstRunnables[b.id] = runnable
+        mainHandler.post(runnable)
+    }
+
+    private fun stopBurst(id: String) {
+        burstRunnables.remove(id)?.let { mainHandler.removeCallbacks(it) }
+    }
+
+    private fun keyCodeToWireName(keyCode: Int): String? = when (keyCode) {
+        KeyEvent.KEYCODE_W -> "KeyW"
+        KeyEvent.KEYCODE_A -> "KeyA"
+        KeyEvent.KEYCODE_S -> "KeyS"
+        KeyEvent.KEYCODE_D -> "KeyD"
+        KeyEvent.KEYCODE_E -> "KeyE"
+        KeyEvent.KEYCODE_Q -> "KeyQ"
+        KeyEvent.KEYCODE_R -> "KeyR"
+        KeyEvent.KEYCODE_C -> "KeyC"
+        KeyEvent.KEYCODE_Z -> "KeyZ"
+        KeyEvent.KEYCODE_F -> "KeyF"
+        KeyEvent.KEYCODE_G -> "KeyG"
+        KeyEvent.KEYCODE_H -> "KeyH"
+        KeyEvent.KEYCODE_M -> "KeyM"
+        KeyEvent.KEYCODE_SPACE -> "Space"
+        KeyEvent.KEYCODE_TAB -> "Tab"
+        KeyEvent.KEYCODE_CTRL_LEFT -> "ControlLeft"
+        KeyEvent.KEYCODE_SHIFT_LEFT -> "ShiftLeft"
+        KeyEvent.KEYCODE_1 -> "Digit1"
+        KeyEvent.KEYCODE_2 -> "Digit2"
+        KeyEvent.KEYCODE_3 -> "Digit3"
+        KeyEvent.KEYCODE_4 -> "Digit4"
+        else -> null
     }
 }
