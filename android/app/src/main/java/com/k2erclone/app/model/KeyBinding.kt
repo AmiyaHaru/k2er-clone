@@ -1,66 +1,252 @@
 package com.k2erclone.app.model
 
 import android.content.Context
-import android.view.KeyEvent
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 
-enum class BindingType {
-    TAP,         // Chạm đơn (bắn, nhảy, hồi máu, nút skill thường)
-    JOYSTICK,    // Di chuyển 8 hướng (WASD hoặc Left Stick)
-    AIM_LOCK,    // Xoay camera FPS (chuột hoặc Right Stick)
-    MOBA_SKILL,  // Nhấn giữ skill -> kéo hướng theo chuột/stick -> thả để tung chiêu
-    SWIPE        // Vuốt nhanh từ (x, y) tới (endX, endY)
+/**
+ * 9-point anchor matching GameScrcpy v3 profile format so controls stay
+ * aligned across different screen resolutions and aspect ratios.
+ */
+enum class Anchor(val wireName: String) {
+    TOP_LEFT("topLeft"),
+    TOP("top"),
+    TOP_RIGHT("topRight"),
+    LEFT("left"),
+    CENTER("center"),
+    RIGHT("right"),
+    BOTTOM_LEFT("bottomLeft"),
+    BOTTOM("bottom"),
+    BOTTOM_RIGHT("bottomRight");
+
+    fun basePoint(screenW: Float, screenH: Float): Pair<Float, Float> = when (this) {
+        TOP_LEFT -> 0f to 0f
+        TOP -> (screenW / 2f) to 0f
+        TOP_RIGHT -> screenW to 0f
+        LEFT -> 0f to (screenH / 2f)
+        CENTER -> (screenW / 2f) to (screenH / 2f)
+        RIGHT -> screenW to (screenH / 2f)
+        BOTTOM_LEFT -> 0f to screenH
+        BOTTOM -> (screenW / 2f) to screenH
+        BOTTOM_RIGHT -> screenW to screenH
+    }
+
+    companion object {
+        fun fromWire(value: String?): Anchor =
+            entries.firstOrNull { it.wireName == value } ?: CENTER
+
+        fun nearest(px: Float, py: Float, screenW: Float, screenH: Float): Anchor {
+            val col = when {
+                px < screenW * 0.33f -> 0
+                px > screenW * 0.67f -> 2
+                else -> 1
+            }
+            val row = when {
+                py < screenH * 0.33f -> 0
+                py > screenH * 0.67f -> 2
+                else -> 1
+            }
+            return when (row * 3 + col) {
+                0 -> TOP_LEFT
+                1 -> TOP
+                2 -> TOP_RIGHT
+                3 -> LEFT
+                4 -> CENTER
+                5 -> RIGHT
+                6 -> BOTTOM_LEFT
+                7 -> BOTTOM
+                else -> BOTTOM_RIGHT
+            }
+        }
+    }
 }
 
+enum class BindingType(val wireName: String) {
+    TAP("tap"),
+    HOLD("hold"),
+    JOYSTICK("wasd"),
+    AIM_LOCK("camera"),
+    MOBA_SKILL("moba_skill"),
+    BURST("burst"),
+    DOUBLE_TAP("double_tap"),
+    SWIPE("swipe");
+
+    companion object {
+        fun fromWire(value: String?): BindingType =
+            entries.firstOrNull { it.wireName == value } ?: TAP
+    }
+}
+
+/**
+ * GameScrcpy v3-compatible control entry.
+ * Position is stored as `anchor` + normalized `offset` relative to screenW/screenH.
+ */
 data class KeyBinding(
     val id: String,
     val label: String,
     val type: BindingType = BindingType.TAP,
-    val keyCode: Int = 0,
-    var x: Float,
-    var y: Float,
-    var endX: Float = 0f,
-    var endY: Float = 0f,
-    var radius: Float = 140f,
+    val inputs: MutableMap<String, String> = mutableMapOf(),
+    var anchor: Anchor = Anchor.CENTER,
+    var offsetX: Float = 0f,
+    var offsetY: Float = 0f,
+    var endOffsetX: Float = 0f,
+    var endOffsetY: Float = 0f,
+    var radius: Float = 0.12f,
+    var sprintScale: Float = 3.0f,
+    var lockKey: String = "KeyE",
     var sensitivity: Float = 1.6f,
+    var burstIntervalMs: Long = 80L,
     val pointerId: Int = 0
+) {
+    fun screenX(screenW: Float): Float = anchor.basePoint(screenW, 0f).first + offsetX * screenW
+    fun screenY(screenH: Float): Float = anchor.basePoint(0f, screenH).second + offsetY * screenH
+
+    fun setFromScreen(px: Float, py: Float, screenW: Float, screenH: Float) {
+        val nearest = Anchor.nearest(px, py, screenW, screenH)
+        val base = nearest.basePoint(screenW, screenH)
+        anchor = nearest
+        offsetX = (px - base.first) / screenW.coerceAtLeast(1f)
+        offsetY = (py - base.second) / screenH.coerceAtLeast(1f)
+    }
+
+    val primaryInput: String
+        get() = inputs["press"] ?: inputs["look"] ?: inputs["up"] ?: label
+}
+
+data class ProfileMeta(
+    val name: String,
+    val app: String = ""
 )
 
 data class KeyProfile(
-    val name: String,
-    val bindings: MutableList<KeyBinding>,
-    val packageName: String = ""
-)
+    val format: String = "gamescrcpy.profile",
+    val version: Int = 3,
+    val meta: ProfileMeta,
+    val controls: MutableList<KeyBinding>
+) {
+    val name: String get() = meta.name
+    val packageName: String get() = meta.app
+}
 
 object ProfileStore {
-    private const val PREFS = "k2erclone_profiles"
-    private const val KEY_PROFILES = "all_profiles"
-    private const val KEY_ACTIVE = "active_profile"
+    private const val PREFS = "k2erclone_profiles_v3"
+    private const val KEY_PROFILES = "all_profiles_v3"
+    private const val KEY_ACTIVE = "active_profile_v3"
     private val gson = Gson()
 
     fun presetFps(): KeyProfile = KeyProfile(
-        name = "FPS (PUBG / CODM)",
-        bindings = mutableListOf(
-            KeyBinding("joy_move", "WASD", BindingType.JOYSTICK, 0, 320f, 760f, radius = 160f, pointerId = 0),
-            KeyBinding("aim_cam", "AIM", BindingType.AIM_LOCK, 0, 1450f, 540f, radius = 320f, sensitivity = 1.8f, pointerId = 1),
-            KeyBinding("btn_fire", "FIRE", BindingType.TAP, KeyEvent.KEYCODE_SPACE, 1720f, 680f, pointerId = 2),
-            KeyBinding("btn_ads", "ADS", BindingType.TAP, KeyEvent.KEYCODE_Q, 1720f, 460f, pointerId = 3),
-            KeyBinding("btn_jump", "JMP", BindingType.TAP, KeyEvent.KEYCODE_E, 1840f, 540f, pointerId = 4),
-            KeyBinding("btn_crouch", "C", BindingType.TAP, KeyEvent.KEYCODE_C, 1560f, 840f, pointerId = 5),
-            KeyBinding("btn_reload", "R", BindingType.TAP, KeyEvent.KEYCODE_R, 1420f, 840f, pointerId = 6)
+        meta = ProfileMeta(name = "FPS (PUBG / Delta Force / CODM)"),
+        controls = mutableListOf(
+            KeyBinding(
+                id = "moveWASD",
+                label = "WASD",
+                type = BindingType.JOYSTICK,
+                inputs = mutableMapOf(
+                    "up" to "KeyW", "down" to "KeyS", "left" to "KeyA", "right" to "KeyD", "sprint" to "ShiftLeft"
+                ),
+                anchor = Anchor.BOTTOM_LEFT,
+                offsetX = 0.16f, offsetY = -0.22f,
+                radius = 0.12f, sprintScale = 3.0f, pointerId = 0
+            ),
+            KeyBinding(
+                id = "look",
+                label = "AIM",
+                type = BindingType.AIM_LOCK,
+                inputs = mutableMapOf("look" to "Mouse.Move"),
+                anchor = Anchor.CENTER,
+                offsetX = 0.22f, offsetY = -0.10f,
+                radius = 0.28f, lockKey = "KeyE", sensitivity = 1.8f, pointerId = 1
+            ),
+            KeyBinding(
+                id = "holdMouseLeft",
+                label = "FIRE",
+                type = BindingType.HOLD,
+                inputs = mutableMapOf("press" to "Mouse.Left"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.12f, offsetY = -0.28f, pointerId = 2
+            ),
+            KeyBinding(
+                id = "tapMouseRight",
+                label = "ADS",
+                type = BindingType.TAP,
+                inputs = mutableMapOf("press" to "Mouse.Right"),
+                anchor = Anchor.RIGHT,
+                offsetX = -0.10f, offsetY = 0.03f, pointerId = 3
+            ),
+            KeyBinding(
+                id = "tapSpace",
+                label = "Space",
+                type = BindingType.TAP,
+                inputs = mutableMapOf("press" to "Space"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.18f, offsetY = -0.33f, pointerId = 4
+            ),
+            KeyBinding(
+                id = "tapR",
+                label = "R",
+                type = BindingType.TAP,
+                inputs = mutableMapOf("press" to "KeyR"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.28f, offsetY = -0.16f, pointerId = 5
+            ),
+            KeyBinding(
+                id = "tapC",
+                label = "C",
+                type = BindingType.TAP,
+                inputs = mutableMapOf("press" to "KeyC"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.22f, offsetY = -0.12f, pointerId = 6
+            )
         )
     )
 
     fun presetMoba(): KeyProfile = KeyProfile(
-        name = "MOBA (Liên Quân / Tốc Chiến)",
-        bindings = mutableListOf(
-            KeyBinding("joy_move", "WASD", BindingType.JOYSTICK, 0, 300f, 780f, radius = 150f, pointerId = 0),
-            KeyBinding("btn_atk", "ATK", BindingType.TAP, KeyEvent.KEYCODE_SPACE, 1760f, 820f, pointerId = 1),
-            KeyBinding("skill_1", "S1", BindingType.MOBA_SKILL, KeyEvent.KEYCODE_Q, 1540f, 840f, radius = 120f, pointerId = 2),
-            KeyBinding("skill_2", "S2", BindingType.MOBA_SKILL, KeyEvent.KEYCODE_E, 1620f, 660f, radius = 120f, pointerId = 3),
-            KeyBinding("skill_3", "ULT", BindingType.MOBA_SKILL, KeyEvent.KEYCODE_R, 1780f, 580f, radius = 130f, pointerId = 4),
-            KeyBinding("btn_heal", "H", BindingType.TAP, KeyEvent.KEYCODE_F, 1360f, 860f, pointerId = 5)
+        meta = ProfileMeta(name = "MOBA (Liên Quân / Tốc Chiến)"),
+        controls = mutableListOf(
+            KeyBinding(
+                id = "moveWASD",
+                label = "WASD",
+                type = BindingType.JOYSTICK,
+                inputs = mutableMapOf("up" to "KeyW", "down" to "KeyS", "left" to "KeyA", "right" to "KeyD"),
+                anchor = Anchor.BOTTOM_LEFT,
+                offsetX = 0.16f, offsetY = -0.22f,
+                radius = 0.12f, pointerId = 0
+            ),
+            KeyBinding(
+                id = "tapAtk",
+                label = "ATK",
+                type = BindingType.TAP,
+                inputs = mutableMapOf("press" to "Space"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.10f, offsetY = -0.18f, pointerId = 1
+            ),
+            KeyBinding(
+                id = "skillQ",
+                label = "Q",
+                type = BindingType.MOBA_SKILL,
+                inputs = mutableMapOf("press" to "KeyQ"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.22f, offsetY = -0.16f,
+                radius = 0.10f, pointerId = 2
+            ),
+            KeyBinding(
+                id = "skillE",
+                label = "E",
+                type = BindingType.MOBA_SKILL,
+                inputs = mutableMapOf("press" to "KeyE"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.18f, offsetY = -0.32f,
+                radius = 0.10f, pointerId = 3
+            ),
+            KeyBinding(
+                id = "skillR",
+                label = "R",
+                type = BindingType.MOBA_SKILL,
+                inputs = mutableMapOf("press" to "KeyR"),
+                anchor = Anchor.BOTTOM_RIGHT,
+                offsetX = -0.09f, offsetY = -0.40f,
+                radius = 0.11f, pointerId = 4
+            )
         )
     )
 
@@ -96,22 +282,21 @@ object ProfileStore {
     fun loadForPackage(context: Context, packageName: String): MutableList<KeyBinding> {
         val all = loadAll(context)
         val existing = all.firstOrNull { it.packageName == packageName }
-        if (existing != null) return existing.bindings
-        // Fallback: copy default FPS preset for this new app
-        val copy = presetFps().copy(name = packageName, packageName = packageName)
+        if (existing != null) return existing.controls
+        val copy = presetFps().copy(meta = ProfileMeta(name = packageName, app = packageName))
         all.add(copy)
         saveAll(context, all)
-        return copy.bindings
+        return copy.controls
     }
 
-    fun saveForPackage(context: Context, packageName: String, bindings: List<KeyBinding>) {
+    fun saveForPackage(context: Context, packageName: String, controls: List<KeyBinding>) {
         val all = loadAll(context)
         val idx = all.indexOfFirst { it.packageName == packageName }
         if (idx >= 0) {
-            all[idx].bindings.clear()
-            all[idx].bindings.addAll(bindings)
+            all[idx].controls.clear()
+            all[idx].controls.addAll(controls)
         } else {
-            all.add(KeyProfile(name = packageName, bindings = bindings.toMutableList(), packageName = packageName))
+            all.add(KeyProfile(meta = ProfileMeta(name = packageName, app = packageName), controls = controls.toMutableList()))
         }
         saveAll(context, all)
     }
@@ -126,19 +311,26 @@ object ProfileStore {
     fun load(context: Context): MutableList<KeyBinding> {
         val activeName = getActiveProfileName(context)
         val all = loadAll(context)
-        return (all.firstOrNull { it.name == activeName } ?: all.first()).bindings
+        return (all.firstOrNull { it.name == activeName } ?: all.first()).controls
     }
 
-    fun save(context: Context, bindings: List<KeyBinding>) {
+    fun save(context: Context, controls: List<KeyBinding>) {
         val activeName = getActiveProfileName(context)
         val all = loadAll(context)
         val idx = all.indexOfFirst { it.name == activeName }
         if (idx >= 0) {
-            all[idx].bindings.clear()
-            all[idx].bindings.addAll(bindings)
+            all[idx].controls.clear()
+            all[idx].controls.addAll(controls)
         } else {
-            all.add(KeyProfile(activeName, bindings.toMutableList()))
+            all.add(KeyProfile(meta = ProfileMeta(name = activeName), controls = controls.toMutableList()))
         }
         saveAll(context, all)
+    }
+
+    fun exportActiveJson(context: Context): String {
+        val activeName = getActiveProfileName(context)
+        val all = loadAll(context)
+        val profile = all.firstOrNull { it.name == activeName } ?: all.first()
+        return gson.toJson(profile)
     }
 }
